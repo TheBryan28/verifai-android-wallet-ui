@@ -30,7 +30,9 @@ import eu.europa.ec.networklogic.repository.AuditRepository
 import eu.europa.ec.networklogic.repository.CreateAuditRequest
 import eu.europa.ec.resourceslogic.R
 import eu.europa.ec.resourceslogic.provider.ResourceProvider
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import java.io.IOException
@@ -92,9 +94,18 @@ class DocumentReaderImpl(
 /** A failure the user can understand; [message] is already translated. */
 class AuditFailure(val reason: Reason, detail: String? = null) : Exception(detail ?: reason.name) {
     enum class Reason {
-        FILE_TOO_LARGE, UNSUPPORTED_TYPE, DAILY_LIMIT, SESSION_LIMIT, NOT_CONFIGURED,
+        FILE_TOO_LARGE, UNSUPPORTED_TYPE, DAILY_LIMIT, SESSION_LIMIT, RATE_LIMITED, NOT_CONFIGURED,
         NETWORK, DOCUMENT_CHANGED, UNREADABLE, NOT_FOUND, UNEXPECTED,
     }
+}
+
+/** What happened to the server copy (document and report) when an audit was deleted. */
+enum class ServerDeletion {
+    /** The server deleted it, it was already gone, or it had been deleted before. */
+    CONFIRMED,
+
+    /** The server did not confirm it after the retries: it deletes the copy when it expires. */
+    LEFT_TO_EXPIRE,
 }
 
 interface DocumentAuditInteractor {
@@ -105,7 +116,8 @@ interface DocumentAuditInteractor {
 
     /**
      * Updates the record from the API. When the analysis is COMPLETED, downloads the report,
-     * stores it encrypted on the phone and deletes the server copy.
+     * stores it encrypted on the phone and deletes the server copy; if the server does not
+     * confirm the deletion, the record is marked with [AuditRecord.serverDeletionPending].
      */
     suspend fun refresh(analysisId: String): Result<AuditRecord>
 
@@ -113,8 +125,11 @@ interface DocumentAuditInteractor {
     suspend fun getRecords(): List<AuditRecord>
     suspend fun getReport(analysisId: String): Result<AuditReport>
 
-    /** Deletes the record and the report on the phone, and anything left on the server. */
-    suspend fun delete(analysisId: String): Result<Unit>
+    /**
+     * Deletes the record and the report on the phone, and anything left on the server.
+     * The phone copy is always deleted; the result says whether the server confirmed its part.
+     */
+    suspend fun delete(analysisId: String): Result<ServerDeletion>
 
     /** Returns the audited document, checking that it has not changed since the audit. */
     suspend fun documentForSigning(analysisId: String): Result<Uri>
@@ -133,13 +148,23 @@ class DocumentAuditInteractorImpl(
     private val resourceProvider: ResourceProvider,
     private val json: Json = Json { ignoreUnknownKeys = true },
     private val clock: () -> Long = System::currentTimeMillis,
+    private val sleep: suspend (Long) -> Unit = { delay(it) },
 ) : DocumentAuditInteractor {
 
     private companion object {
         const val MAX_SIZE_BYTES = 10 * 1024 * 1024
         const val SESSION_RENEWAL_MARGIN_SECONDS = 5 * 60
         val ALLOWED_CONTENT_TYPES = setOf("application/pdf", "image/png", "image/jpeg")
+
+        /** After a 429 on POST /sessions, no new session is requested for this long. */
+        const val SESSION_RATE_LIMIT_PAUSE_MILLIS = 60_000L
+
+        /** Waits before each retry of DELETE /analyses/{id}: 3 retries after the first attempt. */
+        val DELETE_RETRY_DELAYS_MILLIS = listOf(1_000L, 2_000L, 4_000L)
     }
+
+    /** Until when POST /sessions must not be called again, after the API answered 429. */
+    private var sessionRateLimitedUntilMillis = 0L
 
     override val supportedCountries = listOf("CO", "ES")
 
@@ -209,8 +234,11 @@ class DocumentAuditInteractorImpl(
         val completed = updated.copy(hasReport = true).also { auditStorage.saveRecord(it) }
 
         // The phone keeps the report: delete the document and report from the server now
-        runCatching { withSession { token -> auditRepository.deleteAnalysis(token, analysisId) } }
-        completed
+        if (deleteOnServer(analysisId)) {
+            completed
+        } else {
+            completed.copy(serverDeletionPending = true).also { auditStorage.saveRecord(it) }
+        }
     }
 
     override suspend fun getRecord(analysisId: String): AuditRecord? = auditStorage.getRecord(analysisId)
@@ -222,13 +250,12 @@ class DocumentAuditInteractorImpl(
         json.decodeFromString<AuditReport>(reportJson)
     }
 
-    override suspend fun delete(analysisId: String): Result<Unit> = runCatching {
+    override suspend fun delete(analysisId: String): Result<ServerDeletion> = runCatching {
         val record = auditStorage.getRecord(analysisId)
         auditStorage.deleteRecord(analysisId)
-        if (record != null && !record.hasReport) {
-            // Best effort: the server copy also expires on its own
-            runCatching { withSession { token -> auditRepository.deleteAnalysis(token, analysisId) } }
-        }
+        // Once the report is on the phone the server copy was already deleted, unless it was not confirmed
+        val serverCopyLeft = record != null && (!record.hasReport || record.serverDeletionPending)
+        if (!serverCopyLeft || deleteOnServer(analysisId)) ServerDeletion.CONFIRMED else ServerDeletion.LEFT_TO_EXPIRE
     }
 
     override suspend fun documentForSigning(analysisId: String): Result<Uri> = runCatching {
@@ -245,8 +272,11 @@ class DocumentAuditInteractorImpl(
     override fun errorMessage(error: Throwable): String {
         val reason = when (error) {
             is AuditFailure -> error.reason
-            is AuditApiException.LimitReached ->
-                if (error.code == "SESSION_LIMIT_REACHED") AuditFailure.Reason.SESSION_LIMIT else AuditFailure.Reason.DAILY_LIMIT
+            is AuditApiException.LimitReached -> when (error.code) {
+                AuditApiException.LimitReached.SESSION_LIMIT_REACHED -> AuditFailure.Reason.SESSION_LIMIT
+                AuditApiException.LimitReached.SESSION_RATE_LIMITED -> AuditFailure.Reason.RATE_LIMITED
+                else -> AuditFailure.Reason.DAILY_LIMIT
+            }
 
             is AuditApiException.NotFound -> AuditFailure.Reason.NOT_FOUND
             is AuditApiException.RequestFailed ->
@@ -260,6 +290,7 @@ class DocumentAuditInteractorImpl(
             AuditFailure.Reason.UNSUPPORTED_TYPE -> resourceProvider.getString(R.string.audit_error_unsupported_type)
             AuditFailure.Reason.DAILY_LIMIT -> resourceProvider.getString(R.string.audit_error_daily_limit)
             AuditFailure.Reason.SESSION_LIMIT -> resourceProvider.getString(R.string.audit_error_session_limit)
+            AuditFailure.Reason.RATE_LIMITED -> resourceProvider.getString(R.string.audit_error_rate_limited)
             AuditFailure.Reason.NOT_CONFIGURED -> resourceProvider.getString(R.string.audit_error_not_configured)
             AuditFailure.Reason.NETWORK -> resourceProvider.getString(R.string.audit_error_network)
             AuditFailure.Reason.DOCUMENT_CHANGED -> resourceProvider.getString(R.string.audit_error_document_changed)
@@ -298,13 +329,51 @@ class DocumentAuditInteractorImpl(
         ) {
             return current.token
         }
-        val response = auditRepository.createSession().getOrThrow()
+        // After a 429 the polling screens would ask for a session every few seconds: wait instead
+        if (clock() < sessionRateLimitedUntilMillis) {
+            throw AuditApiException.LimitReached(AuditApiException.LimitReached.SESSION_RATE_LIMITED, "Too many sessions")
+        }
+        val response = auditRepository.createSession().onFailure { error ->
+            if (error is AuditApiException.LimitReached) {
+                sessionRateLimitedUntilMillis = clock() + SESSION_RATE_LIMIT_PAUSE_MILLIS
+            }
+        }.getOrThrow()
         val session = AuditSession(
             token = response.token,
             expiresAtEpochSeconds = Instant.parse(response.expiresAt).epochSecond,
         )
         auditStorage.setSession(session)
         return session.token
+    }
+
+    /**
+     * Deletes the server copy of the analysis, retrying with backoff on 409 (still processing),
+     * 5xx and network errors. Returns true when the server deleted it (204) or no longer has it
+     * (404); false when that could not be confirmed, so the copy is left to expire.
+     */
+    private suspend fun deleteOnServer(analysisId: String): Boolean {
+        for (attempt in 0..DELETE_RETRY_DELAYS_MILLIS.size) {
+            if (attempt > 0) sleep(DELETE_RETRY_DELAYS_MILLIS[attempt - 1])
+            val error = try {
+                withSession { token -> auditRepository.deleteAnalysis(token, analysisId) }
+                return true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                e
+            }
+            if (error is AuditApiException.NotFound) return true
+            if (!isRetryableDeletion(error)) return false
+        }
+        return false
+    }
+
+    private fun isRetryableDeletion(error: Throwable): Boolean = when (error) {
+        is AuditApiException.RequestFailed -> error.status == 409 || error.status >= 500
+        // 401 after renewing the session, 429 or 404: retrying would not help
+        is AuditApiException -> false
+        // Network errors (no connection, timeouts)
+        else -> true
     }
 
     private fun sha256Base64(content: ByteArray): String =

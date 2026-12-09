@@ -62,7 +62,10 @@ class TestDocumentAuditInteractor {
     private lateinit var interactor: DocumentAuditInteractor
     private lateinit var closeable: AutoCloseable
 
-    private val nowMillis = 1_800_000_000_000L
+    private var nowMillis = 1_800_000_000_000L
+
+    /** Waits requested by the interactor between DELETE retries. */
+    private val sleeps = mutableListOf<Long>()
 
     @Before
     fun before() {
@@ -77,6 +80,7 @@ class TestDocumentAuditInteractor {
             documentReader = reader,
             resourceProvider = resourceProvider,
             clock = { nowMillis },
+            sleep = { sleeps += it },
         )
     }
 
@@ -169,6 +173,44 @@ class TestDocumentAuditInteractor {
         )
         assertTrue(storage.getRecords().isEmpty())
     }
+
+    @Test
+    fun `Given POST sessions answers 429, When startAudit fails, Then the rate limit message is shown and nothing is sent`() =
+        runTest {
+            repository.sessionError = AuditApiException.LimitReached("SESSION_RATE_LIMITED", "Too many sessions")
+
+            val result = interactor.startAudit(uri, "CO")
+
+            assertEquals(
+                "text-${R.string.audit_error_rate_limited}",
+                interactor.errorMessage(result.exceptionOrNull()!!),
+            )
+            assertEquals(1, repository.sessionCalls)
+            assertEquals(0, repository.createCalls)
+            assertTrue(storage.getRecords().isEmpty())
+        }
+
+    @Test
+    fun `Given POST sessions answered 429, When the user retries within a minute, Then no new session is requested`() =
+        runTest {
+            repository.sessionError = AuditApiException.LimitReached("SESSION_RATE_LIMITED", "Too many sessions")
+            interactor.startAudit(uri, "CO")
+            repository.sessionError = null
+
+            nowMillis += 30_000
+            val retried = interactor.startAudit(uri, "CO")
+
+            assertEquals(1, repository.sessionCalls)
+            assertEquals(
+                "text-${R.string.audit_error_rate_limited}",
+                interactor.errorMessage(retried.exceptionOrNull()!!),
+            )
+
+            nowMillis += 31_000
+            interactor.startAudit(uri, "CO").getOrThrow()
+
+            assertEquals(2, repository.sessionCalls)
+        }
     //endregion
 
     //region refresh
@@ -240,6 +282,131 @@ class TestDocumentAuditInteractor {
 
         assertEquals(AuditStatus.EXPIRED, record.status)
     }
+
+    @Test
+    fun `Given the report has fields the app does not know, When refresh is called, Then the report is still stored`() =
+        runTest {
+            storage.saveRecord(pendingRecord())
+            repository.status = statusResponse(AuditStatus.COMPLETED, reportUrl = "https://s3/report")
+            repository.reportJson = REPORT_JSON_WITH_NEW_FIELDS
+
+            val record = interactor.refresh("analysis-1").getOrThrow()
+
+            assertTrue(record.hasReport)
+            val report = interactor.getReport("analysis-1").getOrThrow()
+            assertEquals("LEY-1480-2011", report.findings.single().citations.single().sourceId)
+        }
+
+    @Test
+    fun `Given DELETE answers 409 while the analysis finishes, When refresh downloads the report, Then it retries with backoff`() =
+        runTest {
+            storage.saveRecord(pendingRecord())
+            repository.status = statusResponse(AuditStatus.COMPLETED, reportUrl = "https://s3/report")
+            repository.deleteErrors += AuditApiException.RequestFailed(409, "busy", "ANALYSIS_IN_PROGRESS")
+            repository.deleteErrors += AuditApiException.RequestFailed(500, "s3", "DELETE_FAILED")
+
+            val record = interactor.refresh("analysis-1").getOrThrow()
+
+            assertEquals(3, repository.deleteCalls)
+            assertEquals(listOf(1_000L, 2_000L), sleeps)
+            assertFalse(record.serverDeletionPending)
+            assertFalse(storage.getRecord("analysis-1")!!.serverDeletionPending)
+        }
+
+    @Test
+    fun `Given DELETE keeps failing, When refresh downloads the report, Then the report is kept and the server copy is left to expire`() =
+        runTest {
+            storage.saveRecord(pendingRecord())
+            repository.status = statusResponse(AuditStatus.COMPLETED, reportUrl = "https://s3/report")
+            repeat(4) { repository.deleteErrors += java.io.IOException("timeout") }
+
+            val record = interactor.refresh("analysis-1").getOrThrow()
+
+            assertEquals(4, repository.deleteCalls)
+            assertEquals(listOf(1_000L, 2_000L, 4_000L), sleeps)
+            assertTrue(record.hasReport)
+            assertTrue(record.serverDeletionPending)
+            assertEquals(record, storage.getRecord("analysis-1"))
+            assertEquals(REPORT_JSON, storage.getReport("analysis-1"))
+        }
+    //endregion
+
+    //region delete
+    @Test
+    fun `Given the server no longer has the analysis, When delete is called, Then the 404 counts as deleted`() = runTest {
+        storage.saveRecord(pendingRecord().copy(status = AuditStatus.FAILED))
+        repository.deleteErrors += AuditApiException.NotFound()
+
+        val result = interactor.delete("analysis-1").getOrThrow()
+
+        assertEquals(ServerDeletion.CONFIRMED, result)
+        assertEquals(1, repository.deleteCalls)
+        assertTrue(sleeps.isEmpty())
+        assertTrue(storage.getRecords().isEmpty())
+    }
+
+    @Test
+    fun `Given DELETE fails with 5xx and then works, When delete is called, Then it retries with backoff`() = runTest {
+        storage.saveRecord(pendingRecord().copy(status = AuditStatus.FAILED))
+        repository.deleteErrors += AuditApiException.RequestFailed(500, "s3", "DELETE_FAILED")
+        repository.deleteErrors += AuditApiException.RequestFailed(502, "gateway")
+        repository.deleteErrors += AuditApiException.RequestFailed(409, "busy", "ANALYSIS_IN_PROGRESS")
+
+        val result = interactor.delete("analysis-1").getOrThrow()
+
+        assertEquals(ServerDeletion.CONFIRMED, result)
+        assertEquals(4, repository.deleteCalls)
+        assertEquals(listOf(1_000L, 2_000L, 4_000L), sleeps)
+        assertEquals(listOf("analysis-1"), repository.deleted)
+    }
+
+    @Test
+    fun `Given DELETE never succeeds, When delete is called, Then the phone copy is deleted and the server copy is left to expire`() =
+        runTest {
+            storage.saveRecord(pendingRecord().copy(status = AuditStatus.FAILED))
+            repeat(10) { repository.deleteErrors += AuditApiException.RequestFailed(500, "s3", "DELETE_FAILED") }
+
+            val result = interactor.delete("analysis-1").getOrThrow()
+
+            assertEquals(ServerDeletion.LEFT_TO_EXPIRE, result)
+            assertEquals(4, repository.deleteCalls)
+            assertTrue(storage.getRecords().isEmpty())
+        }
+
+    @Test
+    fun `Given a client error, When delete is called, Then it is not retried`() = runTest {
+        storage.saveRecord(pendingRecord().copy(status = AuditStatus.FAILED))
+        repository.deleteErrors += AuditApiException.RequestFailed(400, "bad request")
+
+        val result = interactor.delete("analysis-1").getOrThrow()
+
+        assertEquals(ServerDeletion.LEFT_TO_EXPIRE, result)
+        assertEquals(1, repository.deleteCalls)
+        assertTrue(sleeps.isEmpty())
+    }
+
+    @Test
+    fun `Given the report is on the phone and the server confirmed its deletion, When delete is called, Then the API is not called`() =
+        runTest {
+            storage.saveRecord(pendingRecord().copy(status = AuditStatus.COMPLETED, hasReport = true))
+
+            val result = interactor.delete("analysis-1").getOrThrow()
+
+            assertEquals(ServerDeletion.CONFIRMED, result)
+            assertEquals(0, repository.deleteCalls)
+        }
+
+    @Test
+    fun `Given the server deletion was left pending, When delete is called, Then the server is asked again`() = runTest {
+        storage.saveRecord(
+            pendingRecord().copy(status = AuditStatus.COMPLETED, hasReport = true, serverDeletionPending = true)
+        )
+
+        val result = interactor.delete("analysis-1").getOrThrow()
+
+        assertEquals(ServerDeletion.CONFIRMED, result)
+        assertEquals(listOf("analysis-1"), repository.deleted)
+    }
     //endregion
 
     //region documentForSigning
@@ -296,8 +463,16 @@ class TestDocumentAuditInteractor {
         var createError: Throwable? = null
         var status: AuditStatusResponse? = null
         var statusError: Throwable? = null
+        var sessionError: Throwable? = null
+        var sessionCalls = 0
+
+        /** Failures returned by the next DELETE calls, in order; then DELETE succeeds. */
+        val deleteErrors = ArrayDeque<Throwable>()
+        var deleteCalls = 0
 
         override suspend fun createSession(): Result<AuditSessionResponse> {
+            sessionCalls++
+            sessionError?.let { return Result.failure(it) }
             sessionsCreated++
             return Result.success(AuditSessionResponse("token-$sessionsCreated", "2026-11-10T10:00:00Z"))
         }
@@ -329,13 +504,17 @@ class TestDocumentAuditInteractor {
         }
 
         override suspend fun deleteAnalysis(token: String, analysisId: String): Result<Unit> {
+            deleteCalls++
+            deleteErrors.removeFirstOrNull()?.let { return Result.failure(it) }
             deleted += analysisId
             return Result.success(Unit)
         }
 
+        var reportJson = REPORT_JSON
+
         override suspend fun downloadReport(reportUrl: String): Result<String> {
             reportDownloads++
-            return Result.success(REPORT_JSON)
+            return Result.success(reportJson)
         }
     }
 
@@ -376,5 +555,12 @@ class TestDocumentAuditInteractor {
         val PDF_CONTENT = "%PDF-1.7 test".toByteArray()
         const val REPORT_JSON = """{"country":"CO","coverage":"full","summary":{"high":1},
             "findings":[{"clause_index":9,"clause_heading":"OCTAVA","risk":"high","citations":[],"verified":true}]}"""
+
+        /** Optional fields the report may add, which this version of the app does not read. */
+        const val REPORT_JSON_WITH_NEW_FIELDS = """{"country":"CO","coverage":"full","summary":{"high":1},
+            "retrieval_mode":"hybrid","llm_provider":"bedrock","pertinence_summary":{"relevant":1},
+            "findings":[{"clause_index":9,"clause_heading":"OCTAVA","risk":"high","verified":true,
+                "pertinence":"relevant","discarded_citations":[{"source_id":"X"}],
+                "citations":[{"source_id":"LEY-1480-2011","article":"42","quote":"Son ineficaces..."}]}]}"""
     }
 }

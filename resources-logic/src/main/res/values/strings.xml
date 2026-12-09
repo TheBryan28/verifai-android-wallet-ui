@@ -640,7 +640,7 @@
     <string name="audit_country_label">Applicable law</string>
     <string name="audit_country_co">Colombia</string>
     <string name="audit_country_es">Spain and EU</string>
-    <string name="audit_consent">The contract will be sent to VerifAI for analysis. Your personal data is replaced before the AI sees it, and the document is deleted from the server once you download the report. The result is guidance only, not legal advice.</string>
+    <string name="audit_consent">The contract will be sent to VerifAI for analysis. Before the AI sees it, we replace identifiers such as ID numbers, emails, phone numbers, bank accounts and the names we detect; some names may still reach the AI. The document is deleted from the server once you download the report. The result is guidance only, not legal advice.</string>
     <string name="audit_start_button">Analyze contract</string>
     <string name="audit_history_item">Audited contracts</string>
     <string name="audit_error_title">Something went wrong</string>
@@ -648,6 +648,7 @@
     <string name="audit_error_unsupported_type">Only PDF, PNG or JPEG files can be analyzed.</string>
     <string name="audit_error_daily_limit">The service reached its daily analysis limit. Please try again tomorrow.</string>
     <string name="audit_error_session_limit">You reached the maximum number of analyses for now. Please try again later.</string>
+    <string name="audit_error_rate_limited">Too many attempts, try again in a minute.</string>
     <string name="audit_error_not_configured">Contract audit is not configured in this version of the app.</string>
     <string name="audit_error_network">We could not reach the audit service. Check your connection and try again.</string>
     <string name="audit_error_generic">An unexpected error occurred (%1$s). Please try again.</string>
@@ -691,7 +692,7 @@
     <string name="audit_tip_1">VerifAI Wallet keeps your credentials on your phone: you decide what to share and with whom.</string>
     <string name="audit_tip_2">When you present a credential you can share only what is needed, such as being over 18 without revealing your birth date.</string>
     <string name="audit_tip_3">You can sign documents with a qualified electronic signature right from the wallet.</string>
-    <string name="audit_tip_4">Before the AI sees your contract, we replace your personal data with tokens such as [EMAIL_1].</string>
+    <string name="audit_tip_4">Before the AI sees your contract, we replace identifiers such as ID numbers, emails, phone numbers, bank accounts and the names we detect with tokens such as [EMAIL_1]. Some names may still reach the AI.</string>
     <string name="audit_tip_5">Every warning in the report cites the legal article it is based on, with a link to the official source.</string>
     <string name="audit_tip_6">The report is stored encrypted only on your phone, and the server deletes the contract once you download it.</string>
     <string name="audit_tip_7">The transaction history shows who you shared your data with and when.</string>
@@ -716,6 +717,7 @@
     <string name="audit_report_sign">Sign anyway</string>
     <string name="audit_report_dont_sign">Do not sign</string>
     <string name="audit_report_corpus">Law checked: %1$s</string>
+    <string name="audit_report_server_copy_pending">The server did not confirm that it deleted its copy of this contract. It will be deleted automatically when it expires.</string>
 
     <string name="audit_history_title">Audited contracts</string>
     <string name="audit_history_subtitle">Reports are stored encrypted only on this phone.</string>
@@ -726,6 +728,8 @@
     <string name="audit_status_expired">Expired</string>
     <string name="audit_history_delete_title">Delete this analysis?</string>
     <string name="audit_history_delete_message">The report will be deleted from this phone, along with any copy left on the server.</string>
+    <string name="audit_history_server_copy_title">Deleted from this phone</string>
+    <string name="audit_history_server_copy_pending">The server did not confirm that it deleted its copy. It will be deleted automatically when it expires.</string>
     <string name="audit_delete">Delete</string>
     <string name="audit_cancel">Cancel</string>
 

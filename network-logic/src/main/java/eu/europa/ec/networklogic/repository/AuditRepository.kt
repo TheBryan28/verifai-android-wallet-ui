@@ -86,13 +86,31 @@ sealed class AuditApiException(message: String) : Exception(message) {
     /** 401: the session token is missing, invalid or expired. */
     class Unauthorized : AuditApiException("Unauthorized")
 
-    /** 429: `code` is DAILY_LIMIT_REACHED or SESSION_LIMIT_REACHED. */
-    class LimitReached(val code: String, message: String) : AuditApiException(message)
+    /**
+     * 429: `code` is DAILY_LIMIT_REACHED or SESSION_LIMIT_REACHED (POST /analyses), or
+     * SESSION_RATE_LIMITED (POST /sessions: too many sessions from the same address).
+     */
+    class LimitReached(val code: String, message: String) : AuditApiException(message) {
+        companion object {
+            const val DAILY_LIMIT_REACHED = "DAILY_LIMIT_REACHED"
+            const val SESSION_LIMIT_REACHED = "SESSION_LIMIT_REACHED"
+            const val SESSION_RATE_LIMITED = "SESSION_RATE_LIMITED"
+        }
+    }
 
     /** 404: the analysis expired (30 days) or was deleted. */
     class NotFound : AuditApiException("Analysis not found")
 
-    class RequestFailed(val status: Int, message: String) : AuditApiException(message)
+    /**
+     * Any other error status. `code` is the API error code when the body has one, such as
+     * ANALYSIS_IN_PROGRESS (409) or DELETE_FAILED (500) on DELETE /analyses/{id}.
+     */
+    class RequestFailed(val status: Int, message: String, val code: String? = null) : AuditApiException(message) {
+        companion object {
+            const val ANALYSIS_IN_PROGRESS = "ANALYSIS_IN_PROGRESS"
+            const val DELETE_FAILED = "DELETE_FAILED"
+        }
+    }
 }
 
 /**
@@ -106,6 +124,11 @@ interface AuditRepository {
     /** PUT to S3 with exactly the headers of the presigned URL and no Authorization header. */
     suspend fun uploadDocument(upload: AuditUpload, content: ByteArray): Result<Unit>
     suspend fun getAnalysis(token: String, analysisId: String): Result<AuditStatusResponse>
+
+    /**
+     * 204 when deleted. Fails with [AuditApiException.NotFound] when the analysis no longer
+     * exists, or [AuditApiException.RequestFailed] 409 ANALYSIS_IN_PROGRESS / 500 DELETE_FAILED.
+     */
     suspend fun deleteAnalysis(token: String, analysisId: String): Result<Unit>
 
     /** Downloads the report from its presigned URL (valid for 5 minutes). */
@@ -178,15 +201,12 @@ class AuditRepositoryImpl(
         val error = fields?.get("error")?.jsonPrimitive?.content
             ?: fields?.get("message")?.jsonPrimitive?.content
             ?: status.description
+        val code = fields?.get("code")?.jsonPrimitive?.content
         throw when (status) {
             HttpStatusCode.Unauthorized -> AuditApiException.Unauthorized()
             HttpStatusCode.NotFound -> AuditApiException.NotFound()
-            HttpStatusCode.TooManyRequests -> AuditApiException.LimitReached(
-                code = fields?.get("code")?.jsonPrimitive?.content.orEmpty(),
-                message = error,
-            )
-
-            else -> AuditApiException.RequestFailed(status.value, error)
+            HttpStatusCode.TooManyRequests -> AuditApiException.LimitReached(code = code.orEmpty(), message = error)
+            else -> AuditApiException.RequestFailed(status.value, error, code)
         }
     }
 }

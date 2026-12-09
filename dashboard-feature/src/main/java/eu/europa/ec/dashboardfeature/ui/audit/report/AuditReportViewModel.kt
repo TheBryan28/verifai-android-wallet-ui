@@ -39,6 +39,8 @@ data class State(
     val onlyWithIssues: Boolean = true,
     val expanded: Set<Int> = emptySet(),
     val errorMessage: String? = null,
+    /** The server did not confirm that it deleted its copy: it is left to expire. */
+    val serverCopyLeftToExpire: Boolean = false,
 ) : ViewState {
     val visibleFindings
         get() = report?.findings.orEmpty()
@@ -76,7 +78,14 @@ class AuditReportViewModel(
             val record = documentAuditInteractor.getRecord(analysisId)
             documentAuditInteractor.getReport(analysisId)
                 .onSuccess { report ->
-                    setState { copy(isLoading = false, fileName = record?.fileName.orEmpty(), report = report) }
+                    setState {
+                        copy(
+                            isLoading = false,
+                            fileName = record?.fileName.orEmpty(),
+                            report = report,
+                            serverCopyLeftToExpire = record?.serverDeletionPending == true,
+                        )
+                    }
                 }
                 .onFailure { error ->
                     setState { copy(isLoading = false, errorMessage = documentAuditInteractor.errorMessage(error)) }

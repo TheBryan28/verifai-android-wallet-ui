@@ -158,6 +158,10 @@ private fun Content(
             item { Notice(text = stringResource(R.string.audit_report_partial_coverage)) }
         }
 
+        if (state.serverCopyLeftToExpire) {
+            item { Notice(text = stringResource(R.string.audit_report_server_copy_pending)) }
+        }
+
         item {
             Row(horizontalArrangement = Arrangement.spacedBy(SPACING_SMALL.dp)) {
                 FilterChip(

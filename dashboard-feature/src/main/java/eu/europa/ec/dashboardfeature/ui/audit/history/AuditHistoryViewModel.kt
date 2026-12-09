@@ -20,6 +20,7 @@ package eu.europa.ec.dashboardfeature.ui.audit.history
 import androidx.lifecycle.viewModelScope
 import eu.europa.ec.businesslogic.controller.audit.AuditRecord
 import eu.europa.ec.dashboardfeature.interactor.DocumentAuditInteractor
+import eu.europa.ec.dashboardfeature.interactor.ServerDeletion
 import eu.europa.ec.dashboardfeature.ui.audit.model.AuditStatus
 import eu.europa.ec.uilogic.mvi.MviViewModel
 import eu.europa.ec.uilogic.mvi.ViewEvent
@@ -33,6 +34,8 @@ data class State(
     val records: List<AuditRecord> = emptyList(),
     /** Record waiting for the user to confirm its deletion. */
     val pendingDeletion: AuditRecord? = null,
+    /** The last deletion removed the phone copy, but the server copy is left to expire. */
+    val serverCopyLeftToExpire: Boolean = false,
 ) : ViewState
 
 sealed class Event : ViewEvent {
@@ -43,6 +46,7 @@ sealed class Event : ViewEvent {
     data class AskDelete(val record: AuditRecord) : Event()
     data object ConfirmDelete : Event()
     data object CancelDelete : Event()
+    data object DismissServerCopyNotice : Event()
 }
 
 sealed class Effect : ViewSideEffect {
@@ -73,12 +77,18 @@ class AuditHistoryViewModel(
             is Event.CancelDelete -> setState { copy(pendingDeletion = null) }
             is Event.ConfirmDelete -> {
                 val record = viewState.value.pendingDeletion ?: return
-                setState { copy(pendingDeletion = null) }
+                // The phone copy goes at once; the server may take a few retries
+                setState { copy(pendingDeletion = null, records = records.filterNot { it.id == record.id }) }
                 viewModelScope.launch {
-                    documentAuditInteractor.delete(record.id)
-                    setState { copy(records = records.filterNot { it.id == record.id }) }
+                    documentAuditInteractor.delete(record.id).onSuccess { serverDeletion ->
+                        if (serverDeletion == ServerDeletion.LEFT_TO_EXPIRE) {
+                            setState { copy(serverCopyLeftToExpire = true) }
+                        }
+                    }
                 }
             }
+
+            is Event.DismissServerCopyNotice -> setState { copy(serverCopyLeftToExpire = false) }
         }
     }
 
