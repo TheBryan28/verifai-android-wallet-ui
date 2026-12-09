@@ -648,6 +648,7 @@
     <string name="audit_error_unsupported_type">Only PDF, PNG or JPEG files can be analyzed.</string>
     <string name="audit_error_daily_limit">The service reached its daily analysis limit. Please try again tomorrow.</string>
     <string name="audit_error_session_limit">You reached the maximum number of analyses for now. Please try again later.</string>
+    <string name="audit_error_rate_limited">Too many attempts, try again in a minute.</string>
     <string name="audit_error_not_configured">Contract audit is not configured in this version of the app.</string>
     <string name="audit_error_network">We could not reach the audit service. Check your connection and try again.</string>
     <string name="audit_error_generic">An unexpected error occurred (%1$s). Please try again.</string>
@@ -716,6 +717,7 @@
     <string name="audit_report_sign">Sign anyway</string>
     <string name="audit_report_dont_sign">Do not sign</string>
     <string name="audit_report_corpus">Law checked: %1$s</string>
+    <string name="audit_report_server_copy_pending">The server did not confirm that it deleted its copy of this contract. It will be deleted automatically when it expires.</string>
 
     <string name="audit_history_title">Audited contracts</string>
     <string name="audit_history_subtitle">Reports are stored encrypted only on this phone.</string>
@@ -726,6 +728,8 @@
     <string name="audit_status_expired">Expired</string>
     <string name="audit_history_delete_title">Delete this analysis?</string>
     <string name="audit_history_delete_message">The report will be deleted from this phone, along with any copy left on the server.</string>
+    <string name="audit_history_server_copy_title">Deleted from this phone</string>
+    <string name="audit_history_server_copy_pending">The server did not confirm that it deleted its copy. It will be deleted automatically when it expires.</string>
     <string name="audit_delete">Delete</string>
     <string name="audit_cancel">Cancel</string>
 

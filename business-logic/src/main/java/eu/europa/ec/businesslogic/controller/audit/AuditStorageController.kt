@@ -61,6 +61,11 @@ data class AuditRecord(
     val clauseCount: Int? = null,
     val legalSources: Int? = null,
     val hasReport: Boolean = false,
+    /**
+     * True when the server did not confirm that it deleted its copy: the server deletes it
+     * when it expires, and deleting the record from the phone asks the server again.
+     */
+    val serverDeletionPending: Boolean = false,
 )
 
 /**

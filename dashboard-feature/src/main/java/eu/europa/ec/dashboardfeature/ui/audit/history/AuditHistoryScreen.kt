@@ -122,6 +122,19 @@ internal fun AuditHistoryScreen(
             },
         )
     }
+
+    if (state.serverCopyLeftToExpire) {
+        AlertDialog(
+            onDismissRequest = { viewModel.setEvent(Event.DismissServerCopyNotice) },
+            title = { Text(stringResource(R.string.audit_history_server_copy_title)) },
+            text = { Text(stringResource(R.string.audit_history_server_copy_pending)) },
+            confirmButton = {
+                TextButton(onClick = { viewModel.setEvent(Event.DismissServerCopyNotice) }) {
+                    Text(stringResource(R.string.audit_ok))
+                }
+            },
+        )
+    }
 }
 
 @Composable
